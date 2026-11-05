@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,6 +30,13 @@ type Tick struct {
 	AskVolume  uint32
 	BidVolume  uint32
 	Version    time.Time
+}
+
+type HourStatus struct {
+	Instrument    string
+	HourTimestamp time.Time
+	FileName      string
+	TickCount     int
 }
 
 const (
@@ -78,15 +87,23 @@ func main() {
 		log.Fatalf(ColorRed+"[FATAL] Invalid END_DATE: %v"+ColorReset, err)
 	}
 
-	instrumentPrecisions := map[string]int32{
-		"XAUUSD": 3, "AUDJPY": 3, "CHFJPY": 3, "CADJPY": 3, "GBPJPY": 3, "EURJPY": 3,
-		"NZDJPY": 3, "USDJPY": 3, "GBPUSD": 5, "EURUSD": 5, "USDCHF": 5, "USDCAD": 5,
-		"AUDUSD": 5, "NZDUSD": 5, "EURGBP": 5, "EURNZD": 5,
+	instrumentPrecisions, err := selectedInstrumentPrecisions(os.Getenv("INSTRUMENT"))
+	if err != nil {
+		log.Fatalf(ColorRed+"[FATAL] Invalid instrument configuration: %v"+ColorReset, err)
 	}
 
-	inputBaseDir := "resources/bi5"
+	inputBaseDir := strings.TrimSpace(os.Getenv("BI5_ROOT"))
+	if inputBaseDir == "" {
+		inputBaseDir = filepath.Join("resources", "bi5")
+	}
 
 	log.Printf(ColorGreen+"[INFO] Starting conversion for %d instruments (%s to %s)"+ColorReset, len(instrumentPrecisions), startDateStr, endDateStr)
+	log.Printf(ColorBlue+"[INFO] BI5 root: %s"+ColorReset, inputBaseDir)
+
+	completedHours, err := loadCompletedHours(startDate, endDate.AddDate(0, 0, 1))
+	if err != nil {
+		log.Fatalf(ColorRed+"[FATAL] Failed to load completed ingestion hours: %v"+ColorReset, err)
+	}
 
 	logChan := make(chan string, 100)
 	var logWg sync.WaitGroup
@@ -112,10 +129,7 @@ func main() {
 				defer wg.Done()
 
 				pipValue := decimal.New(1, prec)
-				for h := 0; h < 24; h++ {
-					currentTime := time.Date(currentDay.Year(), currentDay.Month(), currentDay.Day(), h, 0, 0, 0, time.UTC)
-					processHourFromFile(currentTime, inst, inputBaseDir, pipValue, logChan)
-				}
+				processDayFromFiles(currentDay, inst, inputBaseDir, pipValue, completedHours, logChan)
 			}(d, instrument, precision)
 		}
 
@@ -157,6 +171,146 @@ func connectDB() (*sql.DB, error) {
 	}
 	log.Println(ColorGreen + "[INFO] Successfully connected to ClickHouse" + ColorReset)
 	return conn, nil
+}
+
+func selectedInstrumentPrecisions(configured string) (map[string]int32, error) {
+	all := map[string]int32{
+		"XAUUSD": 3, "AUDJPY": 3, "CHFJPY": 3, "CADJPY": 3, "GBPJPY": 3, "EURJPY": 3,
+		"NZDJPY": 3, "USDJPY": 3, "GBPUSD": 5, "EURUSD": 5, "USDCHF": 5, "USDCAD": 5,
+		"AUDUSD": 5, "NZDUSD": 5, "EURGBP": 5, "EURNZD": 5,
+	}
+
+	configured = strings.ToUpper(strings.TrimSpace(configured))
+	if configured == "" {
+		return all, nil
+	}
+
+	precision, ok := all[configured]
+	if !ok {
+		return nil, fmt.Errorf("unsupported INSTRUMENT %q", configured)
+	}
+	return map[string]int32{configured: precision}, nil
+}
+
+func completedHourKey(instrument string, hourTimestamp time.Time) string {
+	return fmt.Sprintf("%s|%d", instrument, hourTimestamp.Unix())
+}
+
+func loadCompletedHours(startDate, endDate time.Time) (map[string]struct{}, error) {
+	rows, err := db.Query(`
+		SELECT instrument, hour_timestamp
+		FROM geonera.ticks_status FINAL
+		WHERE status = 'completed' AND hour_timestamp >= ? AND hour_timestamp < ?`,
+		startDate, endDate,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	completed := make(map[string]struct{})
+	for rows.Next() {
+		var instrument string
+		var hourTimestamp time.Time
+		if err := rows.Scan(&instrument, &hourTimestamp); err != nil {
+			return nil, err
+		}
+		completed[completedHourKey(instrument, hourTimestamp)] = struct{}{}
+	}
+	return completed, rows.Err()
+}
+
+func processDayFromFiles(day time.Time, instrument, inputBaseDir string, pipValue decimal.Decimal, completedHours map[string]struct{}, logChan chan<- string) {
+	dayTicks := make([]Tick, 0)
+	statuses := make([]HourStatus, 0, 24)
+
+	for hour := 0; hour < 24; hour++ {
+		hourTimestamp := time.Date(day.Year(), day.Month(), day.Day(), hour, 0, 0, 0, time.UTC)
+		fileName := fmt.Sprintf("%s-%d-%02d-%02d-%02d.bi5", instrument, day.Year(), int(day.Month()), day.Day(), hour)
+		if _, completed := completedHours[completedHourKey(instrument, hourTimestamp)]; completed {
+			logChan <- fmt.Sprintf(ColorGray+"[SKIP] Already processed: %s"+ColorReset, fileName)
+			continue
+		}
+
+		filePath := filepath.Join(inputBaseDir, instrument, fmt.Sprintf("%d", day.Year()), fileName)
+		fileData, err := os.ReadFile(filePath)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				logChan <- fmt.Sprintf(ColorRed+"[ERROR] Failed to read %s: %v"+ColorReset, fileName, err)
+			}
+			continue
+		}
+
+		if len(fileData) == 0 {
+			statuses = append(statuses, HourStatus{Instrument: instrument, HourTimestamp: hourTimestamp, FileName: fileName})
+			continue
+		}
+
+		lzmaReader, err := lzma.NewReader(bytes.NewReader(fileData))
+		if err != nil {
+			logChan <- fmt.Sprintf(ColorRed+"[ERROR] Decompression failed for %s: %v"+ColorReset, fileName, err)
+			continue
+		}
+		decompressedData, err := io.ReadAll(lzmaReader)
+		if err != nil {
+			logChan <- fmt.Sprintf(ColorRed+"[ERROR] Failed reading decompressed data from %s: %v"+ColorReset, fileName, err)
+			continue
+		}
+		ticks, err := parseTicks(decompressedData, hourTimestamp, instrument, pipValue)
+		if err != nil {
+			logChan <- fmt.Sprintf(ColorRed+"[ERROR] Failed to parse ticks for %s: %v"+ColorReset, fileName, err)
+			continue
+		}
+		dayTicks = append(dayTicks, ticks...)
+		statuses = append(statuses, HourStatus{Instrument: instrument, HourTimestamp: hourTimestamp, FileName: fileName, TickCount: len(ticks)})
+	}
+
+	if len(statuses) == 0 {
+		return
+	}
+	if len(dayTicks) > 0 {
+		if err := saveToClickHouse(dayTicks); err != nil {
+			logChan <- fmt.Sprintf(ColorRed+"[ERROR] Failed to save ticks for %s %s: %v"+ColorReset, instrument, day.Format("2006-01-02"), err)
+			return
+		}
+	}
+	if err := saveStatuses(statuses); err != nil {
+		logChan <- fmt.Sprintf(ColorRed+"[ERROR] Failed to save statuses for %s %s: %v"+ColorReset, instrument, day.Format("2006-01-02"), err)
+		return
+	}
+	for _, status := range statuses {
+		if status.TickCount > 0 {
+			logChan <- fmt.Sprintf(ColorGreen+"[OK] Success: %s (%d ticks)"+ColorReset, status.FileName, status.TickCount)
+		} else {
+			logChan <- fmt.Sprintf(ColorYellow+"[WARN] Processed empty file: %s"+ColorReset, status.FileName)
+		}
+	}
+}
+
+func saveStatuses(statuses []HourStatus) error {
+	ctx := context.Background()
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			log.Printf(ColorRed+"[ERROR] Status transaction rollback failed: %v"+ColorReset, err)
+		}
+	}()
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO geonera.ticks_status (instrument, hour_timestamp, status, file_name, tick_count, last_updated)
+		VALUES (?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, status := range statuses {
+		if _, err := stmt.ExecContext(ctx, status.Instrument, status.HourTimestamp, "completed", status.FileName, status.TickCount, time.Now().UTC()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func isHourCompleted(instrument string, hourTimestamp time.Time) (bool, error) {
@@ -307,6 +461,14 @@ func parseTicks(data []byte, hourStart time.Time, instrument string, pipValue de
 		bidPriceRaw := binary.BigEndian.Uint32(tickRecord[8:12])
 		askVolumeRaw := binary.BigEndian.Uint32(tickRecord[12:16])
 		bidVolumeRaw := binary.BigEndian.Uint32(tickRecord[16:20])
+		askVolume, err := volumeRawToUnits(askVolumeRaw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid ask volume at record %d: %w", len(ticks), err)
+		}
+		bidVolume, err := volumeRawToUnits(bidVolumeRaw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid bid volume at record %d: %w", len(ticks), err)
+		}
 
 		tickTimestamp := hourStart.Add(time.Duration(timeOffset) * time.Millisecond)
 
@@ -318,10 +480,23 @@ func parseTicks(data []byte, hourStart time.Time, instrument string, pipValue de
 			Instrument: instrument,
 			Ask:        askPrice,
 			Bid:        bidPrice,
-			AskVolume:  askVolumeRaw,
-			BidVolume:  bidVolumeRaw,
+			AskVolume:  askVolume,
+			BidVolume:  bidVolume,
 			Version:    versionTime,
 		})
 	}
 	return ticks, nil
+}
+
+func volumeRawToUnits(raw uint32) (uint32, error) {
+	volumeMillions := math.Float32frombits(raw)
+	if math.IsNaN(float64(volumeMillions)) || math.IsInf(float64(volumeMillions), 0) || volumeMillions < 0 {
+		return 0, fmt.Errorf("invalid float32 value %v", volumeMillions)
+	}
+
+	units := math.Round(float64(volumeMillions) * 1_000_000)
+	if units > math.MaxUint32 {
+		return 0, fmt.Errorf("volume %.0f exceeds UInt32", units)
+	}
+	return uint32(units), nil
 }
